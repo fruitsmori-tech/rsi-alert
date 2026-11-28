@@ -353,12 +353,12 @@ TICKERS_US = [
     "CL=F",       # USOIL (CL1!と同一のため一本化)
     "ETH-USD",    # ETHUSD
     "^STOXX50E",  # ESXEUR
-    "AVGO", "AMAT", "LRCX", "TXN", "QRVO", "RMBS", "VOOG", "VOOV",
+    "AVGO", "AMAT", "LRCX", "TXN", "RMBS", "VOOG", "VOOV",
     "LMT", "BA", "LHX", "OXY", "CRWV", "IBM", "GOOG", "NFLX", "AMZN",
     "META", "MSFT", "AAPL", "PLTR", "SCCO", "ERO", "BKSY", "SPCX",
     "AREC", "USAR", "IPX", "COIN", "CLSK", "MARA", "PM", "MO", "BTI",
     "PFE", "LLY", "MRNA", "JNJ",
-    "ROKU", "U", "PINS", "RXRX", "ABSI", "QQQ",
+    "U", "PINS", "RXRX", "ABSI", "QQQ",
     "H", "IHG", "HLT", "MAR",
 ]
 
