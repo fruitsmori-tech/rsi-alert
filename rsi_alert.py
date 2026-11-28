@@ -12,6 +12,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -259,6 +260,7 @@ JP_NAMES = {
     "9101.T": "日本郵船",
     "3197.T": "すかいらーくホールディングス",
     "4385.T": "メルカリ",
+    "005930.KS": "サムスン電子",
     "1911.T": "住友林業",
     "1801.T": "大成建設",
     "141A.T": "トライアルホールディングス",
@@ -334,7 +336,7 @@ def display_name(ticker: str) -> str:
 TICKERS_US = [
     "BTC-USD",
     "MSTR", "GEMI", "NVDA", "MRVL", "TER", "INTC", "TSM", "ARM",
-    "ASML", "TSLA", "ORCL", "LITE", "SNDK", "SKHY", "SMSN.L",
+    "ASML", "TSLA", "ORCL", "LITE", "SNDK", "SKHY", "005930.KS",
     "MU", "CAT", "QCOM", "XOM", "CVX", "FORM", "GEV", "BAC", "CRM",
     "^GSPC",      # SP500
     "^SOX",       # SOX
@@ -457,8 +459,124 @@ def compute_macd(close: pd.Series, fast: int = MACD_FAST, slow: int = MACD_SLOW,
 # runners: the same ticker returns bars up to the latest session from a laptop but stops days or
 # weeks earlier on the runner). Each attempt asks Yahoo in a different way, so a retry can land on a
 # fresh response.
-YF_ATTEMPTS = ("download-1y", "history-1y", "download-2y", "download-dated")
+YF_ATTEMPTS = (
+    "download-1y", "history-1y", "download-2y", "download-dated", "merge-1mo", "merge-5d",
+    "yahoo-jp", "kabutan",
+)
 FETCH_ATTEMPT = {}  # ticker -> index in YF_ATTEMPTS that produced the data used
+
+
+YAHOO_JP_HISTORY = "https://finance.yahoo.co.jp/quote/{sym}/history"
+YAHOO_JP_SYMBOL = re.compile(r"^([A-Z]{1,5}|\d{3}[0-9A-Z]\.T)$")  # US tickers and TSE codes only
+YAHOO_JP_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+)
+
+
+def fetch_yahoo_jp_recent(ticker: str, days: int = 100) -> pd.DataFrame:
+    """Recent daily bars from Yahoo! Finance Japan's history table (adjusted close)."""
+    if not YAHOO_JP_SYMBOL.match(ticker):
+        raise ValueError("not covered by Yahoo! Finance Japan")
+    end = datetime.now() + timedelta(days=1)
+    start = end - timedelta(days=days)
+    rows = {}
+    for page in range(1, 8):
+        resp = requests.get(
+            YAHOO_JP_HISTORY.format(sym=ticker),
+            params={
+                "from": start.strftime("%Y%m%d"), "to": end.strftime("%Y%m%d"),
+                "timeFrame": "d", "page": page,
+            },
+            headers={"User-Agent": YAHOO_JP_UA}, timeout=30,
+        )
+        resp.raise_for_status()
+        found = 0
+        for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, re.S):
+            cells = [
+                re.sub(r"<[^>]+>", "", c).strip()
+                for c in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", tr, re.S)
+            ]
+            if len(cells) < 6 or not re.match(r"^\d{4}/\d{1,2}/\d{1,2}$", cells[0]):
+                continue
+            try:
+                close = float(cells[6 if len(cells) > 6 else 4].replace(",", ""))
+            except ValueError:
+                try:
+                    close = float(cells[4].replace(",", ""))
+                except ValueError:
+                    continue
+            rows[pd.to_datetime(cells[0], format="%Y/%m/%d")] = close
+            found += 1
+        if not found:
+            break
+        time.sleep(0.3)
+    if not rows:
+        raise ValueError("no rows from Yahoo! Finance Japan")
+    return pd.DataFrame({"Close": pd.Series(rows)}).sort_index()
+
+
+KABUTAN_US = "https://us.kabutan.jp/stocks/{sym}/historical_prices"
+KABUTAN_JP = "https://kabutan.jp/stock/kabuka"
+
+
+def fetch_kabutan_recent(ticker: str) -> pd.DataFrame:
+    """Recent daily bars from Kabutan (US stocks and TSE codes), newest first on the page."""
+    if not YAHOO_JP_SYMBOL.match(ticker):
+        raise ValueError("not covered by Kabutan")
+    if ticker.endswith(".T"):
+        resp = requests.get(
+            KABUTAN_JP, params={"code": ticker[:-2]}, headers={"User-Agent": YAHOO_JP_UA}, timeout=30
+        )
+    else:
+        resp = requests.get(
+            KABUTAN_US.format(sym=ticker), headers={"User-Agent": YAHOO_JP_UA}, timeout=30
+        )
+    resp.raise_for_status()
+    rows = {}
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", resp.text, re.S):
+        cells = [
+            re.sub(r"<[^>]+>", "", c).strip()
+            for c in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", tr, re.S)
+        ]
+        if len(cells) < 5 or not re.match(r"^\d{2}/\d{1,2}/\d{1,2}$", cells[0]):
+            continue
+        try:
+            rows[pd.to_datetime(cells[0], format="%y/%m/%d")] = float(cells[4].replace(",", ""))
+        except ValueError:
+            continue
+    if not rows:
+        raise ValueError("no rows from Kabutan")
+    return pd.DataFrame({"Close": pd.Series(rows)}).sort_index()
+
+
+def overlay_recent(base: pd.DataFrame, recent: pd.DataFrame) -> pd.DataFrame:
+    if isinstance(base.columns, pd.MultiIndex):
+        base.columns = base.columns.get_level_values(0)
+    if base.index.tz is not None:
+        base.index = base.index.tz_localize(None)
+    recent = recent.dropna(subset=["Close"])
+    return pd.concat([base[~base.index.isin(recent.index)], recent]).sort_index()
+
+
+def fill_missing_from(base: pd.DataFrame, extra: pd.DataFrame) -> pd.DataFrame:
+    """Add the sessions Yahoo's API lacks from another source.
+
+    Recent bars from the other source are on today's price basis, like Yahoo's split-adjusted
+    history, so they are appended as they are (older rows there may be unadjusted and are never used).
+    A jump of more than 50% at the seam means the two bases differ (e.g. a split inside the gap).
+    """
+    if isinstance(base.columns, pd.MultiIndex):
+        base.columns = base.columns.get_level_values(0)
+    if base.index.tz is not None:
+        base.index = base.index.tz_localize(None)
+    close = base["Close"].dropna()
+    if len(close) < max(RSI_PERIOD, BB_PERIOD) + 2:  # Yahoo's API has (almost) no history for it
+        return pd.DataFrame({"Close": extra["Close"]})
+    missing = extra["Close"][~extra.index.isin(close.index) & (extra.index > close.index[-1])]
+    if len(missing) and abs(float(missing.iloc[0]) / float(close.iloc[-1]) - 1) > 0.5:
+        raise ValueError("price basis differs between sources")
+    return pd.DataFrame({"Close": pd.concat([close, missing]).sort_index()})
 
 
 def download_daily(ticker: str, attempt: int = 0):
@@ -468,9 +586,23 @@ def download_daily(ticker: str, attempt: int = 0):
         return yf.Ticker(ticker).history(period="1y", interval="1d", auto_adjust=True)
     if attempt == 2:
         return yf.download(ticker, period="2y", interval="1d", progress=False, auto_adjust=True)
-    start = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
-    end = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
-    return yf.download(ticker, start=start, end=end, interval="1d", progress=False, auto_adjust=True)
+    if attempt == 3:
+        start = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
+        end = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
+        return yf.download(ticker, start=start, end=end, interval="1d", progress=False, auto_adjust=True)
+    base = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=True)
+    if attempt == 6:
+        # Yahoo! Finance Japan serves complete recent bars when Yahoo's API answers with gaps.
+        return fill_missing_from(base, fetch_yahoo_jp_recent(ticker))
+    if attempt == 7:
+        return fill_missing_from(base, fetch_kabutan_recent(ticker))
+    # Long-range responses can carry gaps (missing sessions, a trailing row with an empty close);
+    # short-range ones are served separately, so overlay the recent bars on the 1y history.
+    period = "1mo" if attempt == 4 else "5d"
+    recent = yf.download(ticker, period=period, interval="1d", progress=False, auto_adjust=True)
+    if isinstance(recent.columns, pd.MultiIndex):
+        recent.columns = recent.columns.get_level_values(0)
+    return overlay_recent(base, recent)
 
 
 def check_ticker(ticker: str, attempt: int = 0):
