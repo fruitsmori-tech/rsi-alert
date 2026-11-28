@@ -725,16 +725,26 @@ def run_market(market: str, creds: dict, midday: bool = False, force: bool = Fal
     label, tickers = MARKETS[market]
     rsi_hits, bb_up_hits, bb_down_hits, errors = [], [], [], []
     candidate_hits, dip_hits, wait_hits = [], [], []
-    latest_date = None
-    all_dates = []
+    results = []
 
     for ticker in tickers:
         result, err = check_ticker(ticker)
         if err:
             errors.append(err)
             continue
-        latest_date = result["date"]
-        all_dates.append(latest_date)
+        results.append(result)
+
+    all_dates = [r["date"] for r in results]
+    latest_date = Counter(all_dates).most_common(1)[0][0] if all_dates else None
+
+    # A ticker whose last bar is older than the market's latest session (provider lag, or a
+    # holiday in its own market) would re-report an old signal with old values: leave it out.
+    stale = []
+    if market != "crypto":
+        stale = [r for r in results if r["date"] < latest_date]
+        results = [r for r in results if r["date"] >= latest_date]
+
+    for result in results:
         if result["rsi_crossed_down"]:
             rsi_hits.append(result)
         if result["bb_crossed_up"]:
@@ -788,6 +798,11 @@ def run_market(market: str, creds: dict, midday: bool = False, force: bool = Fal
             lines.append(f"{display_name(h['ticker'])}: 終値 {h['close']} > 上限 {h['upper']}")
     if not any_hits:
         lines.append("該当する銘柄はありませんでした。")
+    if stale:
+        lines.append(
+            "⚠データ未更新のため除外: "
+            + "、".join(f"{display_name(r['ticker'])}({r['date']})" for r in stale)
+        )
 
     message = "\n".join(lines)
 
