@@ -9,7 +9,7 @@ fetches the tickers relevant to that market.
 import argparse
 import json
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import os
 import sys
@@ -453,17 +453,40 @@ def compute_macd(close: pd.Series, fast: int = MACD_FAST, slow: int = MACD_SLOW,
     return macd_line, signal_line, hist
 
 
-def check_ticker(ticker: str):
+# Yahoo sometimes answers a request with an older snapshot of a ticker's history (seen from GitHub's
+# runners: the same ticker returns bars up to the latest session from a laptop but stops days or
+# weeks earlier on the runner). Each attempt asks Yahoo in a different way, so a retry can land on a
+# fresh response.
+YF_ATTEMPTS = ("download-1y", "history-1y", "download-2y", "download-dated")
+FETCH_ATTEMPT = {}  # ticker -> index in YF_ATTEMPTS that produced the data used
+
+
+def download_daily(ticker: str, attempt: int = 0):
+    if attempt == 0:
+        return yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=True)
+    if attempt == 1:
+        return yf.Ticker(ticker).history(period="1y", interval="1d", auto_adjust=True)
+    if attempt == 2:
+        return yf.download(ticker, period="2y", interval="1d", progress=False, auto_adjust=True)
+    start = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
+    end = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
+    return yf.download(ticker, start=start, end=end, interval="1d", progress=False, auto_adjust=True)
+
+
+def check_ticker(ticker: str, attempt: int = 0):
     try:
-        df = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=True)
+        df = download_daily(ticker, attempt)
     except Exception as e:
         return None, f"{ticker}: fetch error ({e})"
     min_bars = max(RSI_PERIOD, BB_PERIOD) + 2
     if df is None or df.empty or len(df) < min_bars:
         return None, f"{ticker}: insufficient data"
+    raw_last = df.index[-1].strftime("%Y-%m-%d")
     close = df["Close"].dropna()
     if isinstance(close, pd.DataFrame):
         close = close.iloc[:, 0]
+    dropped = len(df) - len(close)
+    FETCH_ATTEMPT[ticker] = attempt
 
     rsi = compute_rsi(close)
     upper, lower = compute_bbands(close)
@@ -513,6 +536,9 @@ def check_ticker(ticker: str):
     return {
         "ticker": ticker,
         "date": close.index[-1].strftime("%Y-%m-%d"),
+        "raw_last": raw_last,
+        "dropped": dropped,
+        "attempt": attempt,
         "prev_rsi": round(prev_rsi, 1),
         "curr_rsi": round(curr_rsi, 1),
         "close": round(curr_close, 2),
@@ -529,7 +555,7 @@ def check_ticker(ticker: str):
 
 
 def render_chart(ticker: str, out_path: Path, lookback: int = CHART_LOOKBACK_DAYS):
-    df = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=True)
+    df = download_daily(ticker, FETCH_ATTEMPT.get(ticker, 0))
     close = df["Close"].dropna()
     if isinstance(close, pd.DataFrame):
         close = close.iloc[:, 0]
@@ -730,6 +756,12 @@ def run_market(market: str, creds: dict, midday: bool = False, force: bool = Fal
     for ticker in tickers:
         result, err = check_ticker(ticker)
         if err:
+            for attempt in range(1, len(YF_ATTEMPTS)):
+                result, retry_err = check_ticker(ticker, attempt)
+                if not retry_err:
+                    err = None
+                    break
+        if err:
             errors.append(err)
             continue
         results.append(result)
@@ -743,6 +775,33 @@ def run_market(market: str, creds: dict, midday: bool = False, force: bool = Fal
     if market != "crypto":
         stale = [r for r in results if r["date"] < latest_date]
         results = [r for r in results if r["date"] >= latest_date]
+        still_stale = []
+        for r in stale:
+            t = r["ticker"]
+            print(
+                f"stale {t}: {YF_ATTEMPTS[r['attempt']]} last bar {r['date']} "
+                f"(raw last {r['raw_last']}, NaN rows dropped {r['dropped']}), market latest {latest_date}",
+                file=sys.stderr,
+            )
+            for attempt in range(1, len(YF_ATTEMPTS)):
+                if attempt == r["attempt"]:
+                    continue
+                res, err = check_ticker(t, attempt)
+                if err:
+                    print(f"  retry {YF_ATTEMPTS[attempt]}: {err}", file=sys.stderr)
+                    continue
+                print(
+                    f"  retry {YF_ATTEMPTS[attempt]}: last bar {res['date']} "
+                    f"(raw last {res['raw_last']}, NaN rows dropped {res['dropped']})",
+                    file=sys.stderr,
+                )
+                if res["date"] >= latest_date:
+                    results.append(res)
+                    break
+            else:
+                still_stale.append(r)
+                FETCH_ATTEMPT[t] = r["attempt"]
+        stale = still_stale
 
     for result in results:
         if result["rsi_crossed_down"]:
