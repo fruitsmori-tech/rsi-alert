@@ -12,6 +12,12 @@ on:
     - cron: "57 6 * * 1-5"
     - cron: "13 7 * * 1-5"
     - cron: "29 7 * * 1-5"
+    # KR 12:00 report (sent 12:00-12:59 JST only): backups 12:07 / 12:23 JST (Mon-Fri)
+    - cron: "7 3 * * 1-5"
+    - cron: "23 3 * * 1-5"
+    # KR post-close report (sent 15:40-16:59 JST only): backups 15:45 / 16:01 JST (Mon-Fri)
+    - cron: "45 6 * * 1-5"
+    - cron: "1 7 * * 1-5"
     # US market check (sent 06:10-06:59 JST only): 06:17 / 06:33 / 06:49 JST Tue-Sat (UTC Mon-Fri)
     - cron: "17 21 * * 1-5"
     - cron: "33 21 * * 1-5"
@@ -23,16 +29,17 @@ on:
   workflow_dispatch:
     inputs:
       market:
-        description: "Market to check (jp, us or crypto)"
+        description: "Market to check (jp, kr, us or crypto)"
         required: true
         default: "jp"
         type: choice
         options:
           - jp
+          - kr
           - us
           - crypto
       midday:
-        description: "Run the JP midday BB-only check"
+        description: "Run the midday check (jp or kr)"
         required: false
         default: false
         type: boolean
@@ -66,6 +73,8 @@ jobs:
             case "$SCHEDULE" in
               "3 3 * * 1-5"|"19 3 * * 1-5") market=jp; extra="--midday" ;;
               "41 6 * * 1-5"|"57 6 * * 1-5"|"13 7 * * 1-5"|"29 7 * * 1-5") market=jp ;;
+              "7 3 * * 1-5"|"23 3 * * 1-5") market=kr; extra="--midday" ;;
+              "45 6 * * 1-5"|"1 7 * * 1-5") market=kr ;;
               *"* * 0,6") market=crypto ;;
               *) market=us ;;
             esac
@@ -78,9 +87,9 @@ jobs:
           force=""
           if [ "$EVENT" = "schedule" ] || [ "$INPUT_AUTO" = "true" ]; then
             now=$((10#$(TZ=Asia/Tokyo date +%H) * 60 + 10#$(TZ=Asia/Tokyo date +%M)))
-            if [ "$market" = "jp" ] && [ -n "$extra" ]; then
+            if { [ "$market" = "jp" ] || [ "$market" = "kr" ]; } && [ -n "$extra" ]; then
               lo=720; hi=780   # 12:00-12:59
-            elif [ "$market" = "jp" ]; then
+            elif [ "$market" = "jp" ] || [ "$market" = "kr" ]; then
               lo=940; hi=1020  # 15:40-16:59
             else
               lo=370; hi=420   # 06:10-06:59
