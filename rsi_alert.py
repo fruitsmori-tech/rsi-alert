@@ -264,6 +264,10 @@ JP_NAMES = {
     "3197.T": "すかいらーくホールディングス",
     "4385.T": "メルカリ",
     "005930.KS": "サムスン電子",
+    "000660.KS": "SKハイニックス",
+    "000270.KS": "起亜",
+    "005380.KS": "現代自動車",
+    "^KS11": "KOSPI",
     "2768.T": "双日",
     "5344.T": "MARUWA",
     "4368.T": "扶桑化学工業",
@@ -382,9 +386,18 @@ TICKERS_US = [
     "H", "IHG", "HLT", "MAR",
 ]
 
+TICKERS_KR = [
+    "005930.KS",  # サムスン電子
+    "000660.KS",  # SKハイニックス
+    "000270.KS",  # 起亜
+    "005380.KS",  # 現代自動車
+    "^KS11",      # KOSPI
+]
+
 MARKETS = {
     "jp": ("日本株", TICKERS_JP),
     "us": ("米国株・指数・コモディティ", TICKERS_US),
+    "kr": ("韓国株", TICKERS_KR),
     "crypto": ("暗号資産", ["BTC-USD", "ETH-USD"]),
 }
 
@@ -891,7 +904,7 @@ def market_was_closed(market: str, dates: list) -> bool:
     JP reports cover today's (JST) session; the US report, run in the JST morning, covers the
     session that just closed (today's date in New York). Crypto trades every day.
     """
-    zone = {"jp": "Asia/Tokyo", "us": "America/New_York"}.get(market)
+    zone = {"jp": "Asia/Tokyo", "kr": "Asia/Seoul", "us": "America/New_York"}.get(market)
     if not zone or not dates:
         return False
     expected = datetime.now(ZoneInfo(zone)).strftime("%Y-%m-%d")
@@ -977,7 +990,9 @@ def run_market(market: str, creds: dict, midday: bool = False, force: bool = Fal
         return
 
     any_hits = rsi_hits or bb_up_hits or bb_down_hits or candidate_hits or dip_hits or wait_hits
-    if midday:
+    if midday and market == "kr":  # KRX has no lunch break: this is the session so far
+        lines = [f"【12時時点BBチェック：{label}】", f"{latest_date or '?'} 日足（12時時点）"]
+    elif midday:
         lines = [f"【前場引けBBチェック：{label}】", f"{latest_date or '?'} 日足（前場時点）"]
     else:
         lines = [f"【BB日足チェック：{label}】", f"{latest_date or '?'} 日足"]
@@ -1047,8 +1062,8 @@ def main():
         help="Send even when the market was closed today (manual runs).",
     )
     args = parser.parse_args()
-    if args.midday and args.market != "jp":
-        sys.exit("--midday is only supported with --market jp")
+    if args.midday and args.market not in ("jp", "kr"):
+        sys.exit("--midday is only supported with --market jp or kr")
 
     # Only the scheduled GitHub Actions workflow notifies, so a stray local run can never post at an
     # unscheduled time. --send forces a local notification.
